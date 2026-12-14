@@ -54,6 +54,10 @@ on:
         description: 'Optional prepared fixed-camera scene loop; blank keeps the JPEG static'
         required: false
         default: ''
+      ambient_sound:
+        description: 'Optional subtle ambient bed mixed under music (fireplace, rain, or blank for none)'
+        required: false
+        default: ''
 
 concurrency:
   group: goldensunset-${{ inputs.session_id }}
@@ -72,7 +76,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y ffmpeg python3-pip
-          pip install google-api-python-client google-auth-httplib2 google-auth-oauthlib requests
+          pip install google-api-python-client google-auth-httplib2 google-auth-oauthlib requests numpy
 
       - name: Save inputs to files
         env:
@@ -216,6 +220,137 @@ jobs:
           print(f'Render duration: {duration:.2f}s')
           EOF
 
+      - name: Mix subtle ambient sound bed (optional)
+        env:
+          AMBIENT_SOUND: ${{ inputs.ambient_sound }}
+          AUDIO_DURATION: ${{ env.AUDIO_DURATION }}
+        run: |
+          python3 << 'EOF'
+          import math, os, subprocess, wave
+          import numpy as np
+
+          ambient = os.environ.get('AMBIENT_SOUND', '').strip().lower()
+          if ambient not in {'', 'none', 'fireplace', 'rain'}:
+              raise RuntimeError(f'Unsupported ambient_sound option: {ambient}')
+
+          if ambient in {'', 'none'}:
+              with open(os.environ['GITHUB_ENV'], 'a') as f:
+                  f.write('RENDER_AUDIO=merged_audio.mp3\n')
+                  f.write('RENDER_AUDIO_CODEC=aac\n')
+              print('No ambient sound bed selected; using merged_audio.mp3.')
+              raise SystemExit(0)
+
+          duration = float(os.environ['AUDIO_DURATION'])
+          if not math.isfinite(duration) or duration <= 0:
+              raise RuntimeError('Valid AUDIO_DURATION required before ambient mixing')
+
+          sr = 44100
+          loop_sec = 30
+          fade_sec = 4
+          total_sec = loop_sec + fade_sec
+          n_total = sr * total_sec
+          n_loop = sr * loop_sec
+          n_fade = sr * fade_sec
+
+          rng = np.random.default_rng(20261214)
+          freqs = np.fft.rfftfreq(n_total, 1.0 / sr)
+          t = np.arange(n_total, dtype=np.float64) / sr
+
+          def shaped_noise(lo_hz, hi_hz, tilt=0.5):
+              chans = []
+              safe_f = np.maximum(freqs, 20.0)
+              gain = 1.0 / (safe_f ** tilt)
+              if lo_hz > 0:
+                  gain *= (freqs ** 2) / (freqs ** 2 + lo_hz ** 2)
+              if hi_hz > 0:
+                  gain *= (hi_hz ** 2) / (freqs ** 2 + hi_hz ** 2)
+              gain[0] = 0.0
+              for _ in range(2):
+                  w = rng.standard_normal(n_total)
+                  s = np.fft.irfft(np.fft.rfft(w) * gain, n=n_total)
+                  std = np.std(s)
+                  chans.append(s / std if std > 0 else s)
+              return np.stack(chans, axis=1)
+
+          def add_impulses(buf, rate_hz, dur_range_ms, lo_hz, hi_hz, amp_range):
+              count = int(round(rate_hz * total_sec))
+              starts = rng.integers(0, max(1, n_total - int(sr * dur_range_ms[1] / 1000.0) - 1), size=count)
+              for st in starts:
+                  dur_ms = rng.uniform(dur_range_ms[0], dur_range_ms[1])
+                  length = max(32, int(sr * dur_ms / 1000.0))
+                  tau = max(8.0, length * 0.25)
+                  burst = rng.standard_normal(length)
+                  bf = np.fft.rfftfreq(length, 1.0 / sr)
+                  bg = np.ones_like(bf)
+                  if lo_hz > 0:
+                      bg *= (bf ** 2) / (bf ** 2 + lo_hz ** 2)
+                  if hi_hz > 0:
+                      bg *= (hi_hz ** 2) / (bf ** 2 + hi_hz ** 2)
+                  bg[0] = 0.0
+                  shaped = np.fft.irfft(np.fft.rfft(burst) * bg, n=length)
+                  pk = np.max(np.abs(shaped))
+                  if pk > 0:
+                      shaped /= pk
+                  env = np.exp(-np.arange(length, dtype=np.float64) / tau)
+                  env[:min(12, length)] *= np.linspace(0.0, 1.0, min(12, length))
+                  amp = rng.uniform(amp_range[0], amp_range[1])
+                  pan = rng.uniform(0.18, 0.82)
+                  gl = amp * math.sqrt(1.0 - pan)
+                  gr = amp * math.sqrt(pan)
+                  sig = shaped * env
+                  buf[st:st + length, 0] += sig * gl
+                  buf[st:st + length, 1] += sig * gr
+
+          if ambient == 'fireplace':
+              body = shaped_noise(45.0, 200.0, tilt=1.0)
+              mod = (0.72 + 0.16 * np.sin(2.0 * math.pi * 0.18 * t) + 0.12 * np.sin(2.0 * math.pi * 0.31 * t + 1.1))[:, None]
+              air = shaped_noise(350.0, 1400.0, tilt=0.5) * (0.85 + 0.15 * np.sin(2.0 * math.pi * 0.23 * t + 0.4))[:, None]
+              crackles = np.zeros((n_total, 2), dtype=np.float64)
+              add_impulses(crackles, 4.5, (3.0, 9.0), 1800.0, 9500.0, (0.35, 0.95))
+              add_impulses(crackles, 0.9, (8.0, 22.0), 700.0, 3500.0, (0.30, 0.80))
+              raw = 0.42 * (body * mod) + 0.18 * air + 0.95 * crackles
+          else:
+              rain_main = shaped_noise(220.0, 3200.0, tilt=0.5)
+              rain_mod = (0.88 + 0.07 * np.sin(2.0 * math.pi * 0.12 * t) + 0.05 * np.sin(2.0 * math.pi * 0.23 * t + 0.9))[:, None]
+              rain_low = shaped_noise(70.0, 220.0, tilt=0.8)
+              drops = np.zeros((n_total, 2), dtype=np.float64)
+              add_impulses(drops, 3.5, (4.0, 12.0), 1200.0, 4500.0, (0.12, 0.35))
+              raw = 0.65 * (rain_main * rain_mod) + 0.32 * rain_low + 0.25 * drops
+
+          loop = raw[:n_loop].copy()
+          theta = np.linspace(0.0, 0.5 * np.pi, n_fade, endpoint=False)[:, None]
+          loop[:n_fade] = raw[:n_fade] * np.sin(theta) + raw[n_loop:n_loop + n_fade] * np.cos(theta)
+
+          target_peak = 10.0 ** (-6.0 / 20.0)
+          peak = float(np.max(np.abs(loop)))
+          if not math.isfinite(peak) or peak <= 0:
+              raise RuntimeError('Ambient synthesizer produced silent or invalid output')
+          loop = np.clip(loop * (target_peak / peak), -0.99, 0.99)
+
+          pcm = (loop * 32767.0).astype(np.int16)
+          with wave.open('ambient_loop.wav', 'wb') as wf:
+              wf.setnchannels(2)
+              wf.setsampwidth(2)
+              wf.setframerate(sr)
+              wf.writeframes(pcm.tobytes())
+
+          subprocess.run([
+              'ffmpeg', '-y', '-i', 'merged_audio.mp3',
+              '-stream_loop', '-1', '-i', 'ambient_loop.wav',
+              '-filter_complex',
+              '[0:a]aformat=sample_rates=44100:channel_layouts=stereo[mus];'
+              '[1:a]aformat=sample_rates=44100:channel_layouts=stereo,volume=0.065[amb];'
+              '[mus][amb]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,alimiter=limit=0.95[out]',
+              '-map', '[out]', '-c:a', 'aac', '-b:a', '192k',
+              '-t', str(duration), '-movflags', '+faststart', 'mixed_audio.m4a'
+          ], check=True)
+
+          with open(os.environ['GITHUB_ENV'], 'a') as f:
+              f.write('RENDER_AUDIO=mixed_audio.m4a\n')
+              f.write('RENDER_AUDIO_CODEC=copy\n')
+          print(f'Mixed subtle {ambient} ambient sound bed into mixed_audio.m4a ({duration:.2f}s).')
+          EOF
+
       - name: Build tracklist & final description
         run: |
           python3 << 'EOF'
@@ -326,10 +461,13 @@ jobs:
               ], check=True)
               print('Static camera background prepared; no scene-specific animation configured.')
           # Repeat the prepared picture without re-encoding two hours of frames.
+          render_audio = os.environ.get('RENDER_AUDIO', 'merged_audio.mp3').strip() or 'merged_audio.mp3'
+          render_codec = os.environ.get('RENDER_AUDIO_CODEC', 'aac').strip() or 'aac'
+          audio_flags = ['-c:a', 'copy'] if render_codec == 'copy' else ['-c:a', 'aac', '-b:a', '192k']
           subprocess.run([
               'ffmpeg', '-y', '-stream_loop', '-1', '-i', 'motion_loop.mp4',
-              '-i', 'merged_audio.mp3', '-map', '0:v:0', '-map', '1:a:0',
-              '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k',
+              '-i', render_audio, '-map', '0:v:0', '-map', '1:a:0',
+              '-c:v', 'copy', *audio_flags,
               '-t', str(duration), '-movflags', '+faststart', 'output.mp4'
           ], check=True)
           output_probe = json.loads(subprocess.check_output([
@@ -359,15 +497,18 @@ jobs:
               f":d={total_frames}:s=1080x1920:fps={fps}[v]"
           )
 
+          render_audio = os.environ.get('RENDER_AUDIO', 'merged_audio.mp3').strip() or 'merged_audio.mp3'
+          render_codec = os.environ.get('RENDER_AUDIO_CODEC', 'aac').strip() or 'aac'
+          shorts_audio_flags = ['-c:a', 'copy'] if render_codec == 'copy' else ['-c:a', 'aac', '-b:a', '192k']
           print("Ken Burns Shorts render basliyor...")
           subprocess.run([
               "ffmpeg",
               "-loop", "1", "-framerate", str(fps), "-i", "cover_portrait.jpg",
-              "-i", "merged_audio.mp3",
+              "-i", render_audio,
               "-filter_complex", vf,
               "-map", "[v]", "-map", "1:a",
               "-c:v", "libx264", "-preset", "slow",
-              "-c:a", "aac", "-b:a", "192k",
+              *shorts_audio_flags,
               "-pix_fmt", "yuv420p",
               "-t", "59",
               "-movflags", "+faststart",
@@ -626,3 +767,4 @@ jobs:
             echo "Session ID missing; callback skipped."
             exit 1
           fi
+
